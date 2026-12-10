@@ -10,6 +10,46 @@ function jsonResponse(int $status, array $payload): void
     exit;
 }
 
+function saveMessageHistory(
+    string $email,
+    string $sendTarget,
+    string $message,
+    int $acceptedCount,
+    bool $partial,
+    string $host,
+    string $user,
+    string $pass,
+    string $database
+): bool {
+    try {
+        $historyConn = new mysqli($host, $user, $pass, $database);
+        if ($historyConn->connect_error) {
+            throw new RuntimeException($historyConn->connect_error);
+        }
+
+        $action = $partial ? 'SMS Partially Sent' : 'SMS Message Sent';
+        $details = "Target: {$sendTarget}\nAccepted recipients: {$acceptedCount}\n\nMessage:\n{$message}";
+        $stmt = $historyConn->prepare(
+            'INSERT INTO history (user_email, action, details, created_at) VALUES (?, ?, ?, NOW())'
+        );
+        if (!$stmt) {
+            throw new RuntimeException($historyConn->error);
+        }
+
+        $stmt->bind_param('sss', $email, $action, $details);
+        if (!$stmt->execute()) {
+            throw new RuntimeException($stmt->error);
+        }
+
+        $stmt->close();
+        $historyConn->close();
+        return true;
+    } catch (Throwable $error) {
+        error_log('Message history save failed: ' . $error->getMessage());
+        return false;
+    }
+}
+
 if (!isset($_SESSION['email'])) {
     jsonResponse(401, ['status' => 'error', 'message' => 'Please log in again.']);
 }
@@ -163,6 +203,20 @@ try {
 } catch (Throwable $error) {
     $providerHttpCode = (int) $error->getCode();
     $providerDetail = $error->getMessage();
+    $historySaved = null;
+    if ($acceptedMessages) {
+        $historySaved = saveMessageHistory(
+            $_SESSION['email'],
+            $sendTarget,
+            $message,
+            count($acceptedMessages),
+            true,
+            $host,
+            $user,
+            $pass,
+            $db
+        );
+    }
 
     jsonResponse(
         $providerHttpCode >= 400 ? $providerHttpCode : 502,
@@ -170,8 +224,10 @@ try {
             'status' => 'error',
             'message' => count($acceptedMessages) > 0
                 ? 'The provider accepted some messages before a later request failed.'
+                    . ($historySaved === false ? ' The accepted messages could not be saved to local history.' : '')
                 : 'SMS could not be accepted by the provider.',
             'accepted_count' => count($acceptedMessages),
+            'history_saved' => $historySaved,
             'provider_messages' => $acceptedMessages,
             'provider_http_code' => $providerHttpCode ?: null,
             'detail' => $providerDetail,
@@ -179,10 +235,25 @@ try {
     );
 }
 
+$historySaved = saveMessageHistory(
+    $_SESSION['email'],
+    $sendTarget,
+    $message,
+    count($acceptedMessages),
+    false,
+    $host,
+    $user,
+    $pass,
+    $db
+);
+
 jsonResponse(200, [
     'status' => 'success',
-    'message' => 'The provider accepted the message submission; delivery is not confirmed yet.',
+    'message' => $historySaved
+        ? 'The provider accepted the message submission; delivery is not confirmed yet.'
+        : 'The provider accepted the message submission, but it could not be saved to local history.',
     'accepted_count' => count($acceptedMessages),
+    'history_saved' => $historySaved,
     'provider_messages' => $acceptedMessages,
     'provider_http_code' => $providerHttpCode,
 ]);
